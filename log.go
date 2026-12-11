@@ -3,24 +3,51 @@ package logging
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 var (
-	globalLogger Logger
-	mu           sync.Mutex
-	once         sync.Once
+	// defaultLogger is the global logger until SetLogger replaces it. RegisterLogger
+	// swaps its BaseLogger in place, so references taken from GetLogger before
+	// registration (eg. by packages that log while the config loads) use the
+	// registered BaseLogger too.
+	defaultLogger = newLogger(NewStdLogger())
+	globalLogger  atomic.Value // loggerHolder
+	mu            sync.Mutex
+	once          sync.Once
+	loggerWasSet  bool
 )
 
+// loggerHolder lets atomic.Value store Logger implementations of different concrete types.
+type loggerHolder struct{ Logger }
+
+// baseLoggerHolder lets atomic.Value store BaseLogger implementations of different concrete types.
+type baseLoggerHolder struct{ BaseLogger }
+
+func init() {
+	globalLogger.Store(loggerHolder{defaultLogger})
+}
+
 type logger struct {
-	baseLog BaseLogger
+	baseLog atomic.Value // baseLoggerHolder
+}
+
+func newLogger(base BaseLogger) *logger {
+	l := new(logger)
+	l.baseLog.Store(baseLoggerHolder{base})
+	return l
+}
+
+func (l *logger) base() BaseLogger {
+	return l.baseLog.Load().(baseLoggerHolder).BaseLogger
 }
 
 func (l *logger) SetLevel(level Level) {
-	l.baseLog.SetLevel(level)
+	l.base().SetLevel(level)
 }
 
 func (l *logger) GetLevel() Level {
-	return l.baseLog.GetLevel()
+	return l.base().GetLevel()
 }
 
 func (l *logger) Debug(ctx context.Context, args ...interface{}) {
@@ -43,45 +70,49 @@ func (l *logger) Log(ctx context.Context, level Level, skip int, args ...interfa
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if l.GetLevel() >= level {
-		l.baseLog.Log(ctx, level, skip+1, args...)
+	base := l.base()
+	if base.GetLevel() >= level {
+		base.Log(ctx, level, skip+1, args...)
 	}
 }
 
 // NewLogger creates a new logger with a provided BaseLogger
 func NewLogger(log BaseLogger) Logger {
-	l := new(logger)
 	if log == nil {
 		log = NewStdLogger()
 	}
-	l.baseLog = log
-	return l
+	return newLogger(log)
 }
 
 // GetLogger returns the global logger
 func GetLogger() Logger {
-	if globalLogger == nil {
-		mu.Lock()
-		defer mu.Unlock()
-		globalLogger = NewLogger(nil)
-	}
-	return globalLogger
+	return globalLogger.Load().(loggerHolder).Logger
 }
 
-// SetLogger sets the global logger
+// SetLogger sets the global logger. A later RegisterLogger call has no effect.
 func SetLogger(l Logger) {
 	if l != nil {
 		mu.Lock()
 		defer mu.Unlock()
-		globalLogger = l
+		globalLogger.Store(loggerHolder{l})
+		loggerWasSet = true
 	}
 }
 
-// RegisterLogger register a BaseLogger for global use
+// RegisterLogger registers a BaseLogger for global use. Only the first call has an
+// effect, and only if SetLogger hasn't been called. It takes effect even if the
+// global logger was already used, so it can be called after packages that log
+// during startup (eg. a config loader).
 func RegisterLogger(logger BaseLogger) {
 	once.Do(func() {
-		if globalLogger == nil {
-			globalLogger = NewLogger(logger)
+		mu.Lock()
+		defer mu.Unlock()
+		if loggerWasSet {
+			return
 		}
+		if logger == nil {
+			logger = NewStdLogger()
+		}
+		defaultLogger.baseLog.Store(baseLoggerHolder{logger})
 	})
 }
